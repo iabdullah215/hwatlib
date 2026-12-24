@@ -84,16 +84,19 @@ class HttpClient:
         auth = kwargs.pop("auth", self.options.auth)
 
         if verify is False and self.options.suppress_insecure_warning:
-            try:
-                import warnings
+            import warnings
 
-                import urllib3
+            # Scope the suppression to THIS request only, so one insecure call
+            # never silences InsecureRequestWarning process-wide.
+            with warnings.catch_warnings():
+                try:
+                    import urllib3
 
-                warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
-                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            except Exception:
-                # Best effort: silencing the TLS warning is optional, never fatal.
-                pass
+                    warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+                except Exception:
+                    # Best effort: silencing the TLS warning is optional, never fatal.
+                    pass
+                return self.session.request(method, url, timeout=timeout, verify=verify, auth=auth, **kwargs)
 
         return self.session.request(method, url, timeout=timeout, verify=verify, auth=auth, **kwargs)
 
