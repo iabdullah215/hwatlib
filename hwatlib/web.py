@@ -124,7 +124,10 @@ class WebScanner:
             self.visited.add(url)
             soup = BeautifulSoup(resp.text, HTML_PARSER)
             for link in soup.find_all("a", href=True):
-                abs_url = urllib.parse.urljoin(url, link["href"])
+                href = _attr_str(link.get("href"))
+                if not href:
+                    continue
+                abs_url = urllib.parse.urljoin(url, href)
                 if self.target in abs_url and abs_url not in self.visited:
                     self.found_links.append(abs_url)
                     logger.info("[link] %s", abs_url)
