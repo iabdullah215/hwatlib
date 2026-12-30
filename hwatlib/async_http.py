@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -90,6 +91,8 @@ class AsyncHttpClient:
 
         proxy = self._resolve_proxy(url, kwargs)
         auth = self._resolve_auth(kwargs)
+        if auth is None:
+            self._apply_basic_auth_header(kwargs)
 
         retries = max(0, int(self.options.retries or 0))
         backoff = float(self.options.backoff_factor or 0.0)
@@ -117,12 +120,28 @@ class AsyncHttpClient:
         return self.options.proxies.get(scheme)
 
     def _resolve_auth(self, kwargs: Dict[str, Any]) -> Any:
-        auth = kwargs.pop("auth", None)
-        if auth is not None:
-            return auth
+        # Only an explicitly-passed auth object is forwarded to aiohttp as-is.
+        # Configured HTTP basic credentials are applied as an Authorization
+        # header instead (see _apply_basic_auth_header), avoiding aiohttp's
+        # deprecated BasicAuth helper.
+        return kwargs.pop("auth", None)
+
+    def _basic_auth_header(self) -> Optional[str]:
+        """Build an HTTP Basic ``Authorization`` header from options.auth."""
         if not self.options.auth:
             return None
-        return self._aiohttp.BasicAuth(self.options.auth[0], self.options.auth[1])
+        user, password = self.options.auth[0], self.options.auth[1]
+        token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        return f"Basic {token}"
+
+    def _apply_basic_auth_header(self, kwargs: Dict[str, Any]) -> None:
+        header = self._basic_auth_header()
+        if header is None:
+            return
+        headers = dict(kwargs.get("headers") or {})
+        # Don't override a caller-supplied Authorization header.
+        headers.setdefault("Authorization", header)
+        kwargs["headers"] = headers
 
     async def _request_with_retries(
         self,

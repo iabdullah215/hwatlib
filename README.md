@@ -166,6 +166,21 @@ Generate a read-only report (JSON printed to stdout by default):
 hwat report example.com
 ```
 
+The report scores deterministic, confirmable findings from the data it
+collects: missing security response headers, cookies missing
+Secure/HttpOnly/SameSite, a password form served over cleartext HTTP, and TLS
+posture (expired/weak-protocol/weak-cipher/self-signed/expiring-soon) under a
+top-level `tls` section. All of these are read-only.
+
+Active parameter probing (sending XSS/SQLi/LFI test payloads to query
+parameters) is **off by default** and must be enabled explicitly — use it only
+against authorized targets. Results are reported as *indicators* requiring
+manual confirmation, not confirmed findings:
+
+```bash
+hwat report example.com --active-web      # authorized targets only (also works with --async)
+```
+
 Write report outputs (JSON, Markdown, or a styled HTML report with findings
 grouped by severity):
 

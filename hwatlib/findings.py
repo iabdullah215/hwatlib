@@ -56,8 +56,29 @@ def score_report(report: HwatReport) -> RiskSummary:
     score += r_score
     findings.extend(r_findings)
 
-    w_findings = _score_web_tech(_to_dict(report.web))
+    web_dict = _to_dict(report.web)
+    w_findings = _score_web_tech(web_dict)
     findings.extend(w_findings)
+
+    h_score, h_findings = _score_web_headers(web_dict)
+    score += h_score
+    findings.extend(h_findings)
+
+    c_score, c_findings = _score_web_cookies(web_dict)
+    score += c_score
+    findings.extend(c_findings)
+
+    a_score, a_findings = _score_web_active(web_dict)
+    score += a_score
+    findings.extend(a_findings)
+
+    f_score, f_findings = _score_web_forms(web_dict)
+    score += f_score
+    findings.extend(f_findings)
+
+    t_score, t_findings = _score_tls(_to_dict(report.tls))
+    score += t_score
+    findings.extend(t_findings)
 
     pl_score, pl_findings = _score_plugins(_to_dict(report.plugins))
     score += pl_score
@@ -272,3 +293,277 @@ def _score_web_tech(web_obj: Any) -> List[Finding]:
             recommendation="Use these hints to guide further targeted testing.",
         )
     ]
+
+
+# Response headers checked on every scanned origin. HSTS is handled separately
+# because it is only meaningful over HTTPS (flagging it on an http:// target
+# would be a false positive).
+_SECURITY_HEADERS = {
+    "content-security-policy": "Content-Security-Policy",
+    "x-frame-options": "X-Frame-Options",
+    "x-content-type-options": "X-Content-Type-Options",
+    "referrer-policy": "Referrer-Policy",
+}
+
+
+def _web_headers(web: Dict[str, Any]) -> Dict[str, str]:
+    headers = web.get("headers")
+    if not isinstance(headers, dict):
+        return {}
+    return {str(k).lower(): str(v) for k, v in headers.items()}
+
+
+def _score_web_headers(web_obj: Any) -> tuple[int, List[Finding]]:
+    """Flag standard security response headers that are absent.
+
+    Deterministic and confirmable from a single response: each header is either
+    present or not. HSTS is only checked when the scanned URL is HTTPS.
+    """
+    web = web_obj if isinstance(web_obj, dict) else {}
+    headers = _web_headers(web)
+    if not headers:
+        return 0, []
+
+    missing = [label for key, label in _SECURITY_HEADERS.items() if key not in headers]
+
+    url = str(web.get("url") or "")
+    if url.lower().startswith("https://") and "strict-transport-security" not in headers:
+        missing.append("Strict-Transport-Security")
+
+    if not missing:
+        return 0, []
+
+    return (
+        5,
+        [
+            Finding(
+                category="web",
+                title="Missing security response headers",
+                severity="low",
+                evidence={"missing": sorted(missing)},
+                recommendation=(
+                    "Set the listed headers, e.g. X-Frame-Options: DENY, "
+                    "X-Content-Type-Options: nosniff, a Content-Security-Policy, "
+                    "and HSTS on HTTPS origins."
+                ),
+            )
+        ],
+    )
+
+
+def _score_web_cookies(web_obj: Any) -> tuple[int, List[Finding]]:
+    """Flag a Set-Cookie that is missing the Secure or HttpOnly attribute.
+
+    Best-effort: ``requests`` merges multiple Set-Cookie headers into one
+    comma-joined value, so for several cookies this reports that *some* cookie
+    lacks a flag rather than naming each. For the common single-cookie case it
+    is exact. Secure is only expected on HTTPS origins.
+    """
+    web = web_obj if isinstance(web_obj, dict) else {}
+    headers = _web_headers(web)
+    set_cookie = headers.get("set-cookie")
+    if not set_cookie:
+        return 0, []
+
+    value = set_cookie.lower()
+    url = str(web.get("url") or "")
+    is_https = url.lower().startswith("https://")
+
+    missing: List[str] = []
+    if "httponly" not in value:
+        missing.append("HttpOnly")
+    if is_https and "secure" not in value:
+        missing.append("Secure")
+    if "samesite" not in value:
+        missing.append("SameSite")
+
+    if not missing:
+        return 0, []
+
+    return (
+        5,
+        [
+            Finding(
+                category="web",
+                title="Cookie set without recommended security attributes",
+                severity="low",
+                evidence={"missing_attributes": missing},
+                recommendation=(
+                    "Set HttpOnly (and Secure on HTTPS) on session cookies and an "
+                    "explicit SameSite policy."
+                ),
+            )
+        ],
+    )
+
+
+def _score_web_forms(web_obj: Any) -> tuple[int, List[Finding]]:
+    """Flag a password form served over cleartext HTTP.
+
+    Deterministic: if the scanned URL is http:// and a form contains an
+    ``<input type="password">``, credentials would transit in cleartext.
+    """
+    web = web_obj if isinstance(web_obj, dict) else {}
+    url = str(web.get("url") or "")
+    if not url.lower().startswith("http://"):
+        return 0, []
+
+    forms = web.get("forms")
+    if not isinstance(forms, list):
+        return 0, []
+
+    for form in forms:
+        if not isinstance(form, dict):
+            continue
+        inputs = form.get("inputs")
+        if not isinstance(inputs, list):
+            continue
+        if any(isinstance(i, dict) and str(i.get("type") or "").lower() == "password" for i in inputs):
+            return (
+                10,
+                [
+                    Finding(
+                        category="web",
+                        title="Password form served over cleartext HTTP",
+                        severity="medium",
+                        evidence={"url": url, "action": form.get("action")},
+                        recommendation="Serve the form over HTTPS and submit to an HTTPS action.",
+                    )
+                ],
+            )
+    return 0, []
+
+
+_ACTIVE_TITLES = {
+    "reflected_xss": "Reflected input indicator (unescaped)",
+    "sqli_error": "SQL error indicator (payload-triggered)",
+    "lfi": "Local file inclusion indicator",
+}
+
+
+def _score_web_active(web_obj: Any) -> tuple[int, List[Finding]]:
+    """Turn opt-in active-probe hits into *indicator* findings.
+
+    These come from sending test payloads and are unconfirmed by design, so
+    they are reported at ``low`` with explicit "indicator" wording — never as
+    confirmed high/critical findings. Present only when the caller ran
+    ``web.scan(active=True)``; absent from the safe-by-default report.
+    """
+    web = web_obj if isinstance(web_obj, dict) else {}
+    active = web.get("active")
+    if not isinstance(active, list) or not active:
+        return 0, []
+
+    findings: List[Finding] = []
+    for item in active:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "")
+        title = _ACTIVE_TITLES.get(kind, "Active probe indicator")
+        findings.append(
+            Finding(
+                category="web",
+                title=title,
+                severity="low",
+                evidence={
+                    "param": item.get("param"),
+                    "url": item.get("url"),
+                    "detail": item.get("detail"),
+                },
+                recommendation="Indicator from an active probe; confirm manually before reporting.",
+            )
+        )
+    return (5 if findings else 0), findings
+
+
+# Certificate is treated as expiring soon within this many days.
+_TLS_EXPIRY_WARN_DAYS = 14
+
+
+def _score_tls(tls_obj: Any) -> tuple[int, List[Finding]]:
+    """Turn TLS inspection output into findings.
+
+    Each condition is directly observed from the negotiated connection and
+    certificate (expired, weak protocol/cipher, self-signed, near expiry), so
+    the findings are confirmable. A failed/absent TLS service (``ok`` false)
+    yields nothing.
+    """
+    tls = tls_obj if isinstance(tls_obj, dict) else {}
+    if tls.get("ok") is not True:
+        return 0, []
+
+    host = tls.get("host")
+    port = tls.get("port")
+
+    def _where() -> Dict[str, Any]:
+        return {"host": host, "port": port}
+
+    score = 0
+    findings: List[Finding] = []
+
+    if tls.get("expired") is True:
+        score += 25
+        findings.append(
+            Finding(
+                category="tls",
+                title="TLS certificate expired",
+                severity="high",
+                evidence={**_where(), "not_after": tls.get("not_after")},
+                recommendation="Renew the certificate.",
+            )
+        )
+    else:
+        days = tls.get("days_until_expiry")
+        if isinstance(days, int) and 0 <= days <= _TLS_EXPIRY_WARN_DAYS:
+            score += 5
+            findings.append(
+                Finding(
+                    category="tls",
+                    title="TLS certificate expiring soon",
+                    severity="low",
+                    evidence={**_where(), "days_until_expiry": days, "not_after": tls.get("not_after")},
+                    recommendation="Renew the certificate before it expires.",
+                )
+            )
+
+    if tls.get("weak_protocol") is True:
+        score += 15
+        findings.append(
+            Finding(
+                category="tls",
+                title="Weak TLS protocol negotiated",
+                severity="medium",
+                evidence={**_where(), "protocol": tls.get("protocol")},
+                recommendation="Disable SSLv3/TLS 1.0/1.1; require TLS 1.2+.",
+            )
+        )
+
+    if tls.get("weak_cipher") is True or tls.get("supports_weak_ciphers") is True:
+        score += 15
+        findings.append(
+            Finding(
+                category="tls",
+                title="Weak TLS cipher supported",
+                severity="medium",
+                evidence={
+                    **_where(),
+                    "cipher": tls.get("cipher"),
+                    "supports_weak_ciphers": tls.get("supports_weak_ciphers"),
+                },
+                recommendation="Disable export/NULL/RC4/3DES and other weak ciphers.",
+            )
+        )
+
+    if tls.get("self_signed") is True:
+        score += 5
+        findings.append(
+            Finding(
+                category="tls",
+                title="Self-signed TLS certificate",
+                severity="low",
+                evidence={**_where(), "subject": tls.get("subject")},
+                recommendation="Use a certificate from a trusted CA.",
+            )
+        )
+
+    return score, findings

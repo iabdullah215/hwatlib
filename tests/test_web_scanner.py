@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 import hwatlib.web as web
 from hwatlib.web import (
     WebScanner,
@@ -13,6 +15,9 @@ from hwatlib.web import (
     fetch_js,
     fingerprint_tech,
 )
+
+# WebScanner is deprecated; these tests exercise it on purpose.
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 
 class _Resp:
@@ -85,13 +90,84 @@ def test_scanner_analyze_headers():
     assert sc.analyze_headers() is None
 
 
-def test_scanner_vuln_checks_reflect():
+def test_scanner_xss_reflected_unescaped():
     sc = WebScanner("site.test")
-    # XSS reflects payload; SQLi surfaces an error string; LFI leaks /etc/passwd.
-    sc.session = _Sess(_Resp(text="<script>alert(1)</script> SQL syntax error root:x:0:0"))
-    assert sc.check_xss("q") is None
-    assert sc.check_sqli("id") is None
-    assert sc.check_lfi("file") is None
+    sc.session = _Sess(_Resp(text="<script>alert(1)</script>"))
+    assert sc.check_xss("q") is True
+
+
+def test_scanner_xss_escaped_not_flagged():
+    sc = WebScanner("site.test")
+    # Payload is HTML-encoded on the way out -> not reflected unescaped.
+    sc.session = _Sess(_Resp(text="&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert sc.check_xss("q") is False
+
+
+class _DiffSess:
+    """Returns a DB error only when the query value looks like a SQLi payload."""
+
+    def __init__(self, error_text, clean_text="welcome, user"):
+        self.error_text = error_text
+        self.clean_text = clean_text
+
+    def get(self, url, timeout=5):
+        value = url.split("=", 1)[1] if "=" in url else ""
+        if any(c in value for c in ("'", '"')):
+            return _Resp(text=self.error_text)
+        return _Resp(text=self.clean_text)
+
+
+def test_scanner_sqli_differential_flags_injected_error():
+    sc = WebScanner("site.test")
+    sc.session = _DiffSess("You have an error in your SQL syntax near '''")
+    assert sc.check_sqli("id") is True
+
+
+def test_scanner_sqli_no_flag_when_word_in_baseline():
+    sc = WebScanner("site.test")
+    # The body mentions SQL/database in normal output and never changes:
+    # a naive substring check would false-positive; the differential must not.
+    sc.session = _Sess(_Resp(text="Our database syntax guide mentions SQL and mysql."))
+    assert sc.check_sqli("id") is False
+
+
+def test_scanner_lfi_leak_flagged():
+    sc = WebScanner("site.test")
+    sc.session = _Sess(_Resp(text="root:x:0:0:root:/root:/bin/bash"))
+    assert sc.check_lfi("file") is True
+
+
+def test_scanner_lfi_benign_not_flagged():
+    sc = WebScanner("site.test")
+    sc.session = _Sess(_Resp(text="no such file"))
+    assert sc.check_lfi("file") is False
+
+
+def test_webscanner_emits_deprecation_warning():
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        WebScanner("site.test")
+
+
+def test_webscanner_crawl_rejects_lookalike_host():
+    pages = {
+        "http://site.test": (
+            '<a href="/a">in</a>'
+            '<a href="http://site.test.evil.com/x">lookalike</a>'
+            '<a href="http://evilsite.test/y">substring</a>'
+        ),
+        "http://site.test/a": "<html></html>",
+    }
+
+    class _ScopeSess:
+        def get(self, url, timeout=5):
+            return _Resp(text=pages.get(url, ""))
+
+    sc = WebScanner("site.test")
+    sc.session = _ScopeSess()
+    sc.crawl(depth=2)
+    assert "http://site.test/a" in sc.found_links
+    # Lookalike and substring hosts must never be treated as in scope.
+    assert not any("evil" in link for link in sc.found_links)
 
 
 def test_crawl_functional(monkeypatch):

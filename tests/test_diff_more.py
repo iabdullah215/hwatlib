@@ -54,6 +54,31 @@ def test_diff_reports_tolerates_missing_sections():
     assert d["risk"]["delta"] == 0
     assert d["findings"]["added"] == []
     assert d["web"]["tech_hints_added"] == []
+    assert d["tls"]["changed"] == []
+
+
+def test_diff_tls_reports_posture_change():
+    old = {"tls": {"ok": True, "expired": False, "protocol": "TLSv1.2"}}
+    new = {"tls": {"ok": True, "expired": True, "protocol": "TLSv1.2"}}
+    changed = diff_reports(old, new).to_dict()["tls"]["changed"]
+    fields = {c["field"]: (c["old"], c["new"]) for c in changed}
+    assert fields["expired"] == (False, True)
+    assert "protocol" not in fields  # unchanged field is not reported
+
+
+def test_diff_tls_skips_when_tls_absent_in_a_run():
+    # New run has no reachable TLS service -> no misleading field deltas.
+    old = {"tls": {"ok": True, "expired": False}}
+    new = {"tls": {"ok": False}}
+    assert diff_reports(old, new).to_dict()["tls"]["changed"] == []
+
+
+def test_to_markdown_renders_tls_when_changed():
+    old = {"tls": {"ok": True, "weak_protocol": False}}
+    new = {"tls": {"ok": True, "weak_protocol": True}}
+    md = to_markdown(diff_reports(old, new))
+    assert "## TLS" in md
+    assert "weak_protocol" in md
 
 
 def test_normalize_findings_filters_non_dicts():

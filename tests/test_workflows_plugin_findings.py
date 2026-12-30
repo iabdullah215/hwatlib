@@ -26,7 +26,8 @@ def test_build_report_merges_plugin_findings_into_metadata(monkeypatch):
     # Keep the rest of the pipeline minimal and deterministic.
     monkeypatch.setattr(workflows, "_add_recon", lambda report, session, nmap=False: None)
     monkeypatch.setattr(workflows, "_add_dns", lambda report, target, dns_wordlist=None, reverse_ips=None: None)
-    monkeypatch.setattr(workflows, "_add_web", lambda report, session, url=None: None)
+    monkeypatch.setattr(workflows, "_add_web", lambda report, session, url=None, active=False: None)
+    monkeypatch.setattr(workflows, "_add_tls", lambda report, session: None)
     monkeypatch.setattr(workflows, "_add_privesc", lambda report: None)
     monkeypatch.setattr(workflows, "_add_secrets", lambda report, secrets_paths=None: None)
     monkeypatch.setattr(workflows, "_add_fingerprint", lambda report, ip: None)
@@ -62,12 +63,13 @@ def test_build_report_async_merges_plugin_findings_into_metadata(monkeypatch):
     async def fake_add_dns_async(report, target, dns_wordlist=None, reverse_ips=None):
         return None
 
-    async def fake_add_web_async(report, session, url=None, http_options=None):
+    async def fake_add_web_async(report, session, url=None, http_options=None, active=False):
         return None
 
     monkeypatch.setattr(workflows, "_add_recon_async", fake_add_recon_async)
     monkeypatch.setattr(workflows, "_add_dns_async", fake_add_dns_async)
     monkeypatch.setattr(workflows, "_add_web_async", fake_add_web_async)
+    monkeypatch.setattr(workflows, "_add_tls", lambda report, session: None)
     monkeypatch.setattr(workflows, "_add_privesc", lambda report: None)
     monkeypatch.setattr(workflows, "_add_secrets", lambda report, secrets_paths=None: None)
     monkeypatch.setattr(workflows, "_add_fingerprint", lambda report, ip: None)

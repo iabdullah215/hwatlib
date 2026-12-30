@@ -68,6 +68,7 @@ def test_build_report_ip_target_no_nmap(monkeypatch):
     monkeypatch.setattr(workflows.privesc_mod, "risk_score", lambda raw: real_risk_score({}))
     monkeypatch.setattr(workflows.web_mod, "scan", lambda *a, **k: workflows.WebResult(ok=True))
     monkeypatch.setattr(workflows.fp, "fingerprint_service", lambda ip, port: {"service": "unknown"})
+    monkeypatch.setattr(workflows, "_add_tls", lambda report, session: None)
 
     report = workflows.build_report(target="10.0.0.1", url=None, nmap=False)
     assert report.recon.target == "10.0.0.1"

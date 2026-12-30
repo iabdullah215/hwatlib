@@ -22,6 +22,7 @@ def test_build_report_generates_run_id(monkeypatch):
     real = wf.privesc_mod.risk_score
     monkeypatch.setattr(wf.privesc_mod, "risk_score", lambda raw: real({}))
     monkeypatch.setattr(wf.web_mod, "scan", lambda *a, **k: WebResult(ok=True))
+    monkeypatch.setattr(wf.tls_mod, "inspect_tls_dict", lambda *a, **k: {"ok": False})
     monkeypatch.setattr(wf.fp, "fingerprint_service", lambda ip, port: {})
     report = wf.build_report(target="10.0.0.1", nmap=False)
     assert report.metadata["run_id"].startswith("report-")
@@ -107,6 +108,35 @@ def test_add_web_handles_error(monkeypatch):
     monkeypatch.setattr(wf.web_mod, "scan", boom)
     wf._add_web(report, session, url="http://x")
     assert report.web.ok is False
+
+
+def test_add_tls_uses_base_url_host(monkeypatch):
+    report = new_report(target="example.test")
+    session = new_session("https://example.test")
+    captured = {}
+
+    def fake_inspect(host, port, *, timeout):
+        captured["host"] = host
+        captured["port"] = port
+        return {"ok": True, "host": host, "port": port, "expired": False}
+
+    monkeypatch.setattr(wf.tls_mod, "inspect_tls_dict", fake_inspect)
+    wf._add_tls(report, session)
+    assert captured == {"host": "example.test", "port": 443}
+    assert report.tls["ok"] is True
+
+
+def test_add_tls_handles_error(monkeypatch):
+    report = new_report(target="example.test")
+    session = new_session("example.test")
+
+    def boom(*a, **k):
+        raise RuntimeError("tls down")
+
+    monkeypatch.setattr(wf.tls_mod, "inspect_tls_dict", boom)
+    wf._add_tls(report, session)
+    assert report.tls["ok"] is False
+    assert "tls down" in report.tls["error"]
 
 
 def test_add_privesc(monkeypatch):

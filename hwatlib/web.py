@@ -4,6 +4,7 @@ import csv
 import json
 import re
 import urllib.parse
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -103,8 +104,64 @@ def canonicalize_url(url: str) -> str:
         return url
 
 
+def _same_host(base: str, url: str) -> bool:
+    """True only when ``url`` has the exact same host as ``base``.
+
+    Uses parsed hostnames, not substring/prefix matching, so lookalike hosts
+    such as ``example.com.evil.com`` (substring) or ``example.com`` as a prefix
+    of ``example.community`` are correctly treated as out of scope. Keeping the
+    crawler on-host matters for offensive tooling: following an off-scope link
+    can mean touching an asset you have no authorization to test.
+    """
+
+    try:
+        base_host = urllib.parse.urlsplit(base).hostname
+        url_host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return False
+    return base_host is not None and base_host == url_host
+
+
+# Signatures of actual database error messages. Deliberately narrow: matching
+# bare words like "database" or "syntax" against a response body flags any page
+# that merely mentions them, which is exactly the kind of unconfirmable
+# false-positive a triager rejects. These strings only appear in real backend
+# errors.
+_SQL_ERROR_SIGNATURES = re.compile(
+    r"(you have an error in your sql syntax"
+    r"|warning:\s*\w*_?(?:mysqli?|pg|sqlite|mssql|oci)"
+    r"|unclosed quotation mark after the character string"
+    r"|quoted string not properly terminated"
+    r"|sqlstate\["
+    r"|ora-\d{5}"
+    r"|psql:|pg_query|pg::"
+    r"|sqlite3?\.(?:operational|programming)error"
+    r"|odbc\s+sql\s+server\s+driver"
+    r"|microsoft ole db provider for sql server"
+    r"|supplied argument is not a valid mysql)",
+    re.I,
+)
+
+
 class WebScanner:
+    """Legacy convenience scanner.
+
+    .. deprecated::
+        ``WebScanner`` predates the rate-limited, client-driven functional API
+        (:func:`scan`, :func:`crawl`, :func:`dir_bruteforce`, :func:`fetch_all`
+        and their async variants) and lacks its rate limiting, concurrency,
+        timeout/proxy configuration and typed results. Prefer those functions,
+        passing an :class:`hwatlib.http.HttpClient`. This class is kept for one
+        release for backwards compatibility and will be removed.
+    """
+
     def __init__(self, target, wordlist=None):
+        warnings.warn(
+            "WebScanner is deprecated; use the functional web API "
+            "(web.scan/crawl/dir_bruteforce with an HttpClient) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.target = _normalize_target(target)
         self.wordlist = wordlist
         self.visited = set()
@@ -124,8 +181,11 @@ class WebScanner:
             self.visited.add(url)
             soup = BeautifulSoup(resp.text, HTML_PARSER)
             for link in soup.find_all("a", href=True):
-                abs_url = urllib.parse.urljoin(url, link["href"])
-                if self.target in abs_url and abs_url not in self.visited:
+                href = _attr_str(link.get("href"))
+                if href is None:
+                    continue
+                abs_url = urllib.parse.urljoin(url, href)
+                if _same_host(self.target, abs_url) and abs_url not in self.visited:
                     self.found_links.append(abs_url)
                     logger.info("[link] %s", abs_url)
                     self._crawl(abs_url, depth - 1)
@@ -183,41 +243,85 @@ class WebScanner:
         except requests.RequestException as e:
             logger.warning("Header analysis failed: %s", e)
 
-    # ---------------- BASIC VULN CHECKS ----------------
-    def check_xss(self, param="q"):
-        logger.info("Testing for XSS on param %s", param)
+    # ---------------- BASIC VULN INDICATORS ----------------
+    # These are *indicators*, not confirmed findings. Each reports a single
+    # observable fact (payload reflected unescaped; a DB error appeared only
+    # with the payload; a known file's contents leaked). None of them prove
+    # exploitability on its own — the execution context, injection point and
+    # real impact still need manual confirmation before anything is reported.
+    def check_xss(self, param="q") -> bool:
+        """Return True if an injected script payload is reflected *unescaped*.
+
+        This means only that the raw ``<script>`` tag survives into the
+        response body. Whether it executes depends on where it lands (HTML body
+        vs. attribute vs. JS string) and on CSP — confirm manually.
+        """
+        logger.info("Testing XSS reflection on param %s", param)
         payload = "<script>alert(1)</script>"
         url = f"{self.target}?{param}={payload}"
         try:
             r = self.session.get(url, timeout=5)
-            if payload in r.text:
-                logger.warning("[VULN] Reflected XSS at %s", url)
         except requests.RequestException as e:
             logger.debug("XSS check request failed url=%s error=%s", url, e)
+            return False
+        if payload in r.text:
+            logger.warning(
+                "[indicator] payload reflected unescaped at %s "
+                "(confirm execution context before reporting)",
+                url,
+            )
+            return True
+        return False
 
-    def check_sqli(self, param="id"):
-        logger.info("Testing for SQLi on param %s", param)
-        payloads = ["'", "' OR '1'='1", '" OR "1"="1']
-        for p in payloads:
+    def check_sqli(self, param="id") -> bool:
+        """Return True if a DB error appears only when the payload is injected.
+
+        A baseline request with a benign value is compared against the payload
+        request: an error signature is reported only when it is *absent* from
+        the baseline and *present* with the payload, so a page that merely
+        contains SQL-like words in its normal output is not flagged.
+        """
+        logger.info("Testing SQLi error signatures on param %s", param)
+        baseline_url = f"{self.target}?{param}=1"
+        try:
+            baseline = self.session.get(baseline_url, timeout=5)
+            baseline_has_error = bool(_SQL_ERROR_SIGNATURES.search(baseline.text))
+        except requests.RequestException as e:
+            logger.debug("SQLi baseline request failed url=%s error=%s", baseline_url, e)
+            baseline_has_error = False
+
+        found = False
+        for p in ["'", "' OR '1'='1", '" OR "1"="1']:
             url = f"{self.target}?{param}={p}"
             try:
                 r = self.session.get(url, timeout=5)
-                if re.search(r"(SQL|syntax|database|mysql|odbc)", r.text, re.I):
-                    logger.warning("[VULN] Possible SQLi at %s", url)
             except requests.RequestException as e:
                 logger.debug("SQLi check request failed url=%s error=%s", url, e)
+                continue
+            if _SQL_ERROR_SIGNATURES.search(r.text) and not baseline_has_error:
+                logger.warning(
+                    "[indicator] DB error triggered only by payload at %s "
+                    "(confirm injection before reporting)",
+                    url,
+                )
+                found = True
+        return found
 
-    def check_lfi(self, param="file"):
-        logger.info("Testing for LFI on param %s", param)
-        payloads = ["../../../../etc/passwd", "..\\..\\..\\..\\windows\\win.ini"]
-        for p in payloads:
+    def check_lfi(self, param="file") -> bool:
+        """Return True if a traversal payload leaks a known system file."""
+        logger.info("Testing LFI traversal on param %s", param)
+        found = False
+        for p in ["../../../../etc/passwd", "..\\..\\..\\..\\windows\\win.ini"]:
             url = f"{self.target}?{param}={p}"
             try:
                 r = self.session.get(url, timeout=5)
-                if "root:" in r.text or "[extensions]" in r.text:
-                    logger.warning("[VULN] LFI at %s", url)
             except requests.RequestException as e:
                 logger.debug("LFI check request failed url=%s error=%s", url, e)
+                continue
+            if re.search(r"root:.*:0:0:", r.text) or "[extensions]" in r.text:
+                logger.warning("[indicator] system file contents leaked at %s", url)
+                found = True
+        return found
 
 
 # ----------------
@@ -790,23 +894,223 @@ async def fingerprint_tech_async_dict(url: str, *, client: Optional[AsyncHttpCli
     return (await fingerprint_tech_async(url, client=client)).to_dict()
 
 
-def scan(url: str, *, client: Optional[HttpClient] = None, timeout: float = 5, depth: int = 2) -> WebResult:
+# ----------------
+# Active parameter probes (opt-in, state-free GET requests)
+# ----------------
+# These send crafted values to query parameters, so they are OFF by default and
+# never run as part of the safe-by-default `hwat report`. Each returns a
+# structured *indicator*, not a confirmed finding: the caller/triager still has
+# to confirm execution context, injection point and impact before reporting.
+
+_ACTIVE_DEFAULT_PARAMS = ["id", "q", "page", "file", "search"]
+_XSS_PROBE = "<script>alert(1)</script>"
+_SQLI_PROBES = ["'", "' OR '1'='1", '" OR "1"="1']
+_LFI_PROBES = ["../../../../etc/passwd", "..\\..\\..\\..\\windows\\win.ini"]
+
+
+def _with_param(url: str, param: str, value: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    query[param] = value
+    new_query = urllib.parse.urlencode(query)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path or "/", new_query, ""))
+
+
+def _active_get(url: str, *, client: Optional[HttpClient], timeout: float) -> Optional[str]:
     try:
-        fetch = fetch_all(url, timeout=timeout, client=client)
-        tech = fingerprint_tech(url, timeout=timeout, client=client)
-        sitemap = crawl(url, depth=depth, client=client, timeout=timeout)
-        openapi = discover_openapi(url, client=client, timeout=timeout)
-        return WebResult(ok=True, fetch=fetch, tech=tech, sitemap=sitemap, openapi=openapi)
+        r = client.get(url, timeout=timeout) if client is not None else requests.get(url, timeout=timeout)
+    except requests.RequestException as e:
+        logger.debug("Active probe request failed url=%s error=%s", url, e)
+        return None
+    return r.text or ""
+
+
+def check_reflected_xss(
+    url: str, param: str, *, client: Optional[HttpClient] = None, timeout: float = 5
+) -> Optional[Dict[str, Any]]:
+    """Indicator: a script payload on ``param`` is reflected unescaped."""
+    probe = _with_param(_normalize_target(url), param, _XSS_PROBE)
+    body = _active_get(probe, client=client, timeout=timeout)
+    if body is not None and _XSS_PROBE in body:
+        return {
+            "type": "reflected_xss",
+            "param": param,
+            "url": probe,
+            "detail": "payload reflected unescaped; confirm execution context",
+        }
+    return None
+
+
+def check_sqli_error(
+    url: str, param: str, *, client: Optional[HttpClient] = None, timeout: float = 5
+) -> Optional[Dict[str, Any]]:
+    """Indicator: a DB error appears on ``param`` only with an injected quote."""
+    base = _normalize_target(url)
+    baseline = _active_get(_with_param(base, param, "1"), client=client, timeout=timeout)
+    baseline_has_error = bool(baseline and _SQL_ERROR_SIGNATURES.search(baseline))
+    if baseline_has_error:
+        return None
+    for probe_value in _SQLI_PROBES:
+        probe = _with_param(base, param, probe_value)
+        body = _active_get(probe, client=client, timeout=timeout)
+        if body and _SQL_ERROR_SIGNATURES.search(body):
+            return {
+                "type": "sqli_error",
+                "param": param,
+                "url": probe,
+                "detail": "DB error triggered only by payload; confirm injection",
+            }
+    return None
+
+
+def check_lfi(
+    url: str, param: str, *, client: Optional[HttpClient] = None, timeout: float = 5
+) -> Optional[Dict[str, Any]]:
+    """Indicator: a traversal payload on ``param`` leaks a known system file."""
+    base = _normalize_target(url)
+    for probe_value in _LFI_PROBES:
+        probe = _with_param(base, param, probe_value)
+        body = _active_get(probe, client=client, timeout=timeout)
+        if body and (re.search(r"root:.*:0:0:", body) or "[extensions]" in body):
+            return {
+                "type": "lfi",
+                "param": param,
+                "url": probe,
+                "detail": "system file contents leaked",
+            }
+    return None
+
+
+def active_checks(
+    url: str,
+    *,
+    params: Optional[List[str]] = None,
+    client: Optional[HttpClient] = None,
+    timeout: float = 5,
+) -> List[Dict[str, Any]]:
+    """Run the active parameter probes and return any indicators found.
+
+    Opt-in and intrusive: sends test payloads to the given query parameters.
+    Use only against authorized targets. Each result is an indicator requiring
+    manual confirmation, never a confirmed finding.
+    """
+    base = _normalize_target(url)
+    names = params if params is not None else _ACTIVE_DEFAULT_PARAMS
+    indicators: List[Dict[str, Any]] = []
+    for name in names:
+        for probe in (check_reflected_xss, check_sqli_error, check_lfi):
+            hit = probe(base, name, client=client, timeout=timeout)
+            if hit is not None:
+                indicators.append(hit)
+    return indicators
+
+
+def scan(
+    url: str,
+    *,
+    client: Optional[HttpClient] = None,
+    timeout: float = 5,
+    depth: int = 2,
+    active: bool = False,
+    active_params: Optional[List[str]] = None,
+) -> WebResult:
+    base = _normalize_target(url)
+    try:
+        fetch = fetch_all(base, timeout=timeout, client=client)
+        tech = fingerprint_tech(base, timeout=timeout, client=client)
+        sitemap = crawl(base, depth=depth, client=client, timeout=timeout)
+        openapi = discover_openapi(base, client=client, timeout=timeout)
+        indicators = (
+            active_checks(base, params=active_params, client=client, timeout=timeout) if active else []
+        )
+        return WebResult(
+            ok=True, url=base, fetch=fetch, tech=tech, sitemap=sitemap, openapi=openapi, active=indicators
+        )
     except Exception as e:
-        logger.exception("Web scan failed url=%s depth=%s: %s", url, depth, e)
-        return WebResult(ok=False, error=str(e))
+        logger.exception("Web scan failed url=%s depth=%s: %s", base, depth, e)
+        return WebResult(ok=False, url=base, error=str(e))
 
 
-async def scan_async(url: str, *, client: Optional[AsyncHttpClient] = None, depth: int = 2) -> WebResult:
+async def check_reflected_xss_async(
+    url: str, param: str, *, client: AsyncHttpClient
+) -> Optional[Dict[str, Any]]:
+    """Async indicator: a script payload on ``param`` is reflected unescaped."""
+    probe = _with_param(_normalize_target(url), param, _XSS_PROBE)
+    body = await _fetch_text_async(probe, client=client)
+    if body is not None and _XSS_PROBE in body:
+        return {
+            "type": "reflected_xss",
+            "param": param,
+            "url": probe,
+            "detail": "payload reflected unescaped; confirm execution context",
+        }
+    return None
+
+
+async def check_sqli_error_async(
+    url: str, param: str, *, client: AsyncHttpClient
+) -> Optional[Dict[str, Any]]:
+    """Async indicator: a DB error appears on ``param`` only with an injected quote."""
+    base = _normalize_target(url)
+    baseline = await _fetch_text_async(_with_param(base, param, "1"), client=client)
+    if baseline and _SQL_ERROR_SIGNATURES.search(baseline):
+        return None
+    for probe_value in _SQLI_PROBES:
+        probe = _with_param(base, param, probe_value)
+        body = await _fetch_text_async(probe, client=client)
+        if body and _SQL_ERROR_SIGNATURES.search(body):
+            return {
+                "type": "sqli_error",
+                "param": param,
+                "url": probe,
+                "detail": "DB error triggered only by payload; confirm injection",
+            }
+    return None
+
+
+async def check_lfi_async(
+    url: str, param: str, *, client: AsyncHttpClient
+) -> Optional[Dict[str, Any]]:
+    """Async indicator: a traversal payload on ``param`` leaks a known system file."""
+    base = _normalize_target(url)
+    for probe_value in _LFI_PROBES:
+        probe = _with_param(base, param, probe_value)
+        body = await _fetch_text_async(probe, client=client)
+        if body and (re.search(r"root:.*:0:0:", body) or "[extensions]" in body):
+            return {"type": "lfi", "param": param, "url": probe, "detail": "system file contents leaked"}
+    return None
+
+
+async def active_checks_async(
+    url: str,
+    *,
+    params: Optional[List[str]] = None,
+    client: AsyncHttpClient,
+) -> List[Dict[str, Any]]:
+    """Async counterpart to :func:`active_checks`. Opt-in and intrusive."""
+    base = _normalize_target(url)
+    names = params if params is not None else _ACTIVE_DEFAULT_PARAMS
+    tasks = []
+    for name in names:
+        tasks.append(check_reflected_xss_async(base, name, client=client))
+        tasks.append(check_sqli_error_async(base, name, client=client))
+        tasks.append(check_lfi_async(base, name, client=client))
+    results = await asyncio.gather(*tasks)
+    return [hit for hit in results if hit is not None]
+
+
+async def scan_async(
+    url: str,
+    *,
+    client: Optional[AsyncHttpClient] = None,
+    depth: int = 2,
+    active: bool = False,
+    active_params: Optional[List[str]] = None,
+) -> WebResult:
     base = _normalize_target(url)
     if client is None:
         async with AsyncHttpClient() as c:
-            return await scan_async(base, client=c, depth=depth)
+            return await scan_async(base, client=c, depth=depth, active=active, active_params=active_params)
     try:
         fetch, tech, sitemap, openapi = await asyncio.gather(
             fetch_all_async(base, client=client),
@@ -814,10 +1118,15 @@ async def scan_async(url: str, *, client: Optional[AsyncHttpClient] = None, dept
             crawl_async(base, depth=depth, client=client),
             discover_openapi_async(base, client=client),
         )
-        return WebResult(ok=True, fetch=fetch, tech=tech, sitemap=sitemap, openapi=openapi)
+        indicators = (
+            await active_checks_async(base, params=active_params, client=client) if active else []
+        )
+        return WebResult(
+            ok=True, url=base, fetch=fetch, tech=tech, sitemap=sitemap, openapi=openapi, active=indicators
+        )
     except Exception as e:
         logger.exception("Async web scan failed url=%s depth=%s: %s", base, depth, e)
-        return WebResult(ok=False, error=str(e))
+        return WebResult(ok=False, url=base, error=str(e))
 
 
 def _cookie_names(set_cookie: str) -> List[str]:

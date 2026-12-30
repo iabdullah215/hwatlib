@@ -26,11 +26,36 @@ def test_resolve_proxy_none_when_unset():
 
 def test_resolve_auth_variants():
     client = AsyncHttpClient(options=HttpOptions(auth=("u", "p")))
+    # An explicit auth object is forwarded to aiohttp unchanged.
     assert client._resolve_auth({"auth": "explicit"}) == "explicit"
-    ba = client._resolve_auth({})
-    assert ba is not None  # aiohttp.BasicAuth instance
+    # Configured basic creds are no longer returned as an auth object.
+    assert client._resolve_auth({}) is None
     client2 = AsyncHttpClient()
     assert client2._resolve_auth({}) is None
+
+
+def test_basic_auth_applied_as_header():
+    client = AsyncHttpClient(options=HttpOptions(auth=("u", "p")))
+    # u:p -> base64 dXNlcg==-style value.
+    assert client._basic_auth_header() == "Basic dTpw"
+    kwargs: dict = {}
+    client._apply_basic_auth_header(kwargs)
+    assert kwargs["headers"]["Authorization"] == "Basic dTpw"
+
+
+def test_basic_auth_header_absent_without_creds():
+    client = AsyncHttpClient()
+    assert client._basic_auth_header() is None
+    kwargs: dict = {}
+    client._apply_basic_auth_header(kwargs)
+    assert "headers" not in kwargs
+
+
+def test_basic_auth_does_not_override_caller_header():
+    client = AsyncHttpClient(options=HttpOptions(auth=("u", "p")))
+    kwargs = {"headers": {"Authorization": "Bearer tok"}}
+    client._apply_basic_auth_header(kwargs)
+    assert kwargs["headers"]["Authorization"] == "Bearer tok"
 
 
 def test_backoff_sleep_zero(monkeypatch):

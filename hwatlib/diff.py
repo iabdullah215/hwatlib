@@ -16,6 +16,7 @@ class DiffSummary:
     findings: Dict[str, Any]
     web: Dict[str, Any]
     recon: Dict[str, Any]
+    tls: Dict[str, Any]
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -23,6 +24,7 @@ class DiffSummary:
             "findings": self.findings,
             "web": self.web,
             "recon": self.recon,
+            "tls": self.tls,
         }
 
 
@@ -38,8 +40,9 @@ def diff_reports(old: Dict[str, Any], new: Dict[str, Any]) -> DiffSummary:
 
     web = _diff_web(_get_dict(old, "web"), _get_dict(new, "web"))
     recon = _diff_recon(_get_dict(old, "recon"), _get_dict(new, "recon"))
+    tls = _diff_tls(_get_dict(old, "tls"), _get_dict(new, "tls"))
 
-    return DiffSummary(risk=risk, findings=findings, web=web, recon=recon)
+    return DiffSummary(risk=risk, findings=findings, web=web, recon=recon, tls=tls)
 
 
 def to_markdown(diff: DiffSummary) -> str:
@@ -66,6 +69,11 @@ def to_markdown(diff: DiffSummary) -> str:
     lines.append("## Recon")
     lines.append(f"- ports_added: {rc.get('ports_added', [])}")
     lines.append(f"- ports_removed: {rc.get('ports_removed', [])}")
+
+    t = d.get("tls") or {}
+    if t.get("changed"):
+        lines.append("## TLS")
+        lines.append(f"- changed: {t.get('changed', [])}")
 
     return "\n".join(lines) + "\n"
 
@@ -154,3 +162,34 @@ def _diff_recon(old_recon: Dict[str, Any], new_recon: Dict[str, Any]) -> Dict[st
         "ports_added": sorted(new_ports - old_ports),
         "ports_removed": sorted(old_ports - new_ports),
     }
+
+
+# TLS posture fields whose change between runs is worth surfacing.
+_TLS_WATCH_FIELDS = (
+    "expired",
+    "weak_protocol",
+    "weak_cipher",
+    "supports_weak_ciphers",
+    "self_signed",
+    "protocol",
+    "issuer",
+    "not_after",
+)
+
+
+def _diff_tls(old_tls: Dict[str, Any], new_tls: Dict[str, Any]) -> Dict[str, Any]:
+    """Report TLS posture fields that changed between two runs.
+
+    Only compares when both runs reached a TLS service (``ok`` true), so a
+    target that gains or drops TLS does not produce misleading field deltas.
+    """
+    if old_tls.get("ok") is not True or new_tls.get("ok") is not True:
+        return {"changed": []}
+
+    changed: List[Dict[str, Any]] = []
+    for field in _TLS_WATCH_FIELDS:
+        old_val = old_tls.get(field)
+        new_val = new_tls.get(field)
+        if old_val != new_val:
+            changed.append({"field": field, "old": old_val, "new": new_val})
+    return {"changed": changed}

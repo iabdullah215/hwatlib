@@ -14,6 +14,7 @@ Small, runnable snippets showing the `hwatlib` Python API.
 pip install -e ".[async,dns]"
 python examples/reverse_shell_payloads.py     # offline, safe
 python examples/recon_report.py example.com   # network: use an authorized target
+python examples/security_findings.py example.com
 python examples/web_enum.py http://localhost:8000
 python examples/config_profile.py
 ```
@@ -22,5 +23,6 @@ python examples/config_profile.py
 | ------- | ------------- | ------- |
 | `reverse_shell_payloads.py` | Generating/encoding reverse-shell payloads | No |
 | `recon_report.py` | Building a safe-by-default `HwatReport` (JSON/Markdown) | Yes |
+| `security_findings.py` | Listing report findings + TLS posture (and opt-in `--active`) | Yes |
 | `web_enum.py` | Fetching headers/forms/JS and crawling | Yes |
 | `config_profile.py` | Loading validated config profiles | No |

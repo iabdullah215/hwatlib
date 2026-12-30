@@ -55,6 +55,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     p_report.add_argument("--nmap", action="store_true", help="Enable nmap scan (off by default)")
+    p_report.add_argument(
+        "--active-web",
+        dest="active_web",
+        action="store_true",
+        help=(
+            "Send test payloads to query parameters for XSS/SQLi/LFI indicators "
+            "(off by default; authorized targets only)"
+        ),
+    )
 
     p_report.add_argument(
         "--log-format",
@@ -118,26 +127,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cfg = load_config(profile=args.profile, path=args.config)
     http = _merge_http_options(cfg.http, args)
 
-    if args.async_mode:
-        if importlib.util.find_spec("aiohttp") is None:
-            raise SystemExit("Async mode requires aiohttp. Install with: pip install -e '.[async]'")
-
-        from .workflows_async import build_report_async
-
-        report = asyncio.run(
-            build_report_async(
-                target=args.target,
-                url=args.url,
-                dns_wordlist=args.dns_wordlist,
-                reverse_ips=args.reverse_ip,
-                secrets_paths=args.secrets_path,
-                plugins=args.plugin,
-                http_options=http,
-                nmap=bool(args.nmap),
-            )
-        )
-    else:
-        report = _run_report(args, http)
+    report = _run_report(args, http)
 
     if args.compare:
         _attach_diff(report, args.compare)
@@ -188,6 +178,7 @@ def _run_report(args: argparse.Namespace, http: HttpOptions) -> HwatReport:
         plugins=args.plugin,
         http_options=http,
         nmap=bool(args.nmap),
+        active_web=bool(getattr(args, "active_web", False)),
     )
 
 
@@ -207,6 +198,7 @@ def _run_report_async(args: argparse.Namespace, http: HttpOptions) -> HwatReport
             plugins=args.plugin,
             http_options=http,
             nmap=bool(args.nmap),
+            active_web=bool(getattr(args, "active_web", False)),
         )
     )
 
