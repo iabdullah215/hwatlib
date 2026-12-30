@@ -48,7 +48,9 @@ jobs:
 
   tests:
     name: Tests (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # ubuntu-latest (now 26.04) no longer provides Python 3.9 via setup-python,
+    # so run the 3.9 matrix entry on the last runner that ships it.
+    runs-on: ${{ matrix.python-version == '3.9' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
