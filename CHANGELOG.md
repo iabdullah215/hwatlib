@@ -8,6 +8,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Deeper secret detection** (`secrets.py`): added high-confidence structured
+  patterns (private keys, Slack/Google/Stripe/SendGrid keys, JWTs, basic-auth
+  URLs); source files (`.py`/`.js`/`.ts`/…) and key material (`.pem`/`.key`) are
+  now scanned, not just config files; a placeholder allowlist suppresses obvious
+  non-secrets (`changeme`, `your_api_key_here`, `${VAR}`, …); and an opt-in
+  Shannon-entropy pass (`scan_paths(entropy=True)`) flags long high-entropy
+  tokens no named pattern caught.
+- **TLS run-over-run diffing** (`diff.py`): `hwat report --compare` now reports
+  changed TLS posture fields (expired, weak protocol/cipher, self-signed,
+  issuer, expiry) under `metadata.diff.tls`, rendered in Markdown and HTML.
+- **Active web probing in `--async` mode** (`web.scan_async(active=True)` /
+  `web.active_checks_async`): the opt-in XSS/SQLi/LFI indicator probes now have
+  full async parity, so `hwat report --active-web --async` works (previously a
+  no-op under `--async`).
+- **Deterministic web findings in the report pipeline** (`findings.py`): the
+  previously tech-hints-only web phase now also emits confirmable findings from
+  data already collected — **missing security response headers** (CSP,
+  X-Frame-Options, X-Content-Type-Options, Referrer-Policy, and HSTS on HTTPS),
+  **cookies missing Secure/HttpOnly/SameSite**, and a **password form served
+  over cleartext HTTP**. `WebResult` now records the scanned `url` so
+  scheme-dependent checks (HSTS, Secure, cleartext form) are accurate.
+- **TLS posture in `hwat report`** (`workflows._add_tls` + `findings._score_tls`):
+  `tls.inspect_tls` is now wired into the report (new top-level `tls` section)
+  and scored — expired certificate (high), weak protocol/cipher (medium),
+  expiring-soon and self-signed (low). Previously the TLS module existed but was
+  never invoked by the report pipeline.
+- **Opt-in active web probing** (`web.scan(active=True)` / `hwat report
+  --active-web`): functional `check_reflected_xss`, `check_sqli_error` (baseline
+  differential) and `check_lfi` probes, aggregated by `web.active_checks`. Off by
+  default and excluded from the safe-by-default report; results are reported as
+  **indicators** (`low`, "confirm manually") rather than confirmed findings. Not
+  available in `--async` mode.
 - **Async plugin hooks** (`plugins.run_checks_async`): checks may now be
   `async def`; async checks are awaited and sync checks run in a worker thread,
   executed concurrently in the `--async` workflow. Sync `run_checks` also
@@ -78,8 +110,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Raised the global coverage floor from 50% to 80%.
 - Grouped GitHub Actions Dependabot updates into a single PR.
+- `WebScanner`'s basic vulnerability checks (`check_xss`, `check_sqli`,
+  `check_lfi`) now return a `bool` and report **indicators** rather than
+  `[VULN]` findings. `check_sqli` compares against a benign baseline and only
+  flags a database-error signature that the payload introduces (narrow,
+  real-error regex instead of matching bare words like "database"); `check_xss`
+  flags only payloads reflected unescaped. This stops the checks from emitting
+  unconfirmable results that a triager would reject.
+- mypy now type-checks against Python 3.10 (the lowest version it still
+  supports) instead of 3.11, keeping static analysis closer to the project's
+  3.9 floor; the 3.9 runtime remains covered by the CI test matrix.
+- Tests now treat `DeprecationWarning`/`PendingDeprecationWarning` as errors
+  (via `filterwarnings`), so an upstream removal surfaces in CI instead of in
+  production; known un-fixable third-party deprecations are ignored explicitly.
+- Removed a dead, duplicated async dispatch path in the report CLI: `main()` now
+  routes both sync and async through a single `_run_report`, so the two modes
+  can no longer drift.
+
+### Deprecated
+- `web.WebScanner` now emits a `DeprecationWarning`. It predates the
+  rate-limited, client-driven functional API (`web.scan` / `crawl` /
+  `dir_bruteforce` / `fetch_all` and their async variants) and will be removed
+  in a future release; use those functions with an `HttpClient` instead.
 
 ### Fixed
+- `AsyncHttpClient` now sends configured HTTP basic credentials as a self-built
+  `Authorization` header instead of aiohttp's deprecated `BasicAuth` helper,
+  removing a `DeprecationWarning` (and the test suppression that hid it). An
+  explicitly-passed `auth=` object is still forwarded to aiohttp unchanged, and
+  a caller-supplied `Authorization` header is never overridden.
+- `WebScanner` crawl scope now compares parsed hostnames instead of a substring
+  match, so lookalike hosts (e.g. `site.test.evil.com`) and prefix collisions
+  are correctly treated as out of scope — preventing the crawler from following
+  links off the authorized target.
 - Python 3.9 compatibility: `AsyncHttpClient` now creates its `asyncio.Semaphore`
   lazily inside a running loop instead of at construction time.
 - Python 3.9/3.10 compatibility: `recon.banner_grab_async` uses `asyncio.wait_for`

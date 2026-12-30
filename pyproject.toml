@@ -83,6 +83,14 @@ hwatlib = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# Turn deprecation warnings into test failures so an upstream removal is caught
+# here rather than in production. Scoped to (pending) deprecations to avoid
+# unrelated dependency warnings (e.g. ResourceWarning) breaking CI on bumps.
+# Known third-party deprecations we cannot fix from here are ignored explicitly.
+filterwarnings = [
+	"error::DeprecationWarning",
+	"error::PendingDeprecationWarning",
+]
 
 [tool.ruff]
 target-version = "py39"
@@ -97,7 +105,11 @@ ignore = ["E501"]
 known-first-party = ["hwatlib"]
 
 [tool.mypy]
-python_version = "3.11"
+# Type-check against the lowest interpreter mypy still supports (3.10) rather
+# than a mid-range version, so we stay closer to the project's 3.9 floor.
+# mypy itself no longer targets 3.9; the 3.9 runtime is covered by the pytest
+# matrix in CI.
+python_version = "3.10"
 files = ["hwatlib"]
 warn_return_any = false
 warn_unused_configs = true
