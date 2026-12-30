@@ -2,7 +2,7 @@
 
 A practical pentesting and exploitation library with wrappers for recon, web enumeration, reverse shells, and privilege escalation.
 
-> ⚠️ **Authorized use only.** `hwatlib` is offensive-security tooling. Use it
+> **Authorized use only.** `hwatlib` is offensive-security tooling. Use it
 > **only** against systems you own or have **explicit, prior, written
 > permission** to test. Unauthorized access to computer systems is illegal in
 > most jurisdictions, and you are solely responsible for how you use this
