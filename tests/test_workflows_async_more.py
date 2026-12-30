@@ -49,7 +49,7 @@ def test_build_report_async_ip_target(monkeypatch):
     # Patch the network/system phases so the async pipeline stays hermetic.
     monkeypatch.setattr(wfa, "AsyncHttpClient", _FakeAsyncClient)
 
-    async def fake_scan_async(base_url, *, client, depth):
+    async def fake_scan_async(base_url, *, client, depth, active=False, active_params=None):
         return WebResult(ok=True)
 
     monkeypatch.setattr(wfa.web_mod, "scan_async", fake_scan_async)
@@ -58,6 +58,7 @@ def test_build_report_async_ip_target(monkeypatch):
     monkeypatch.setattr(wfa.sync_workflows.privesc_mod, "run_checks", lambda: {})
     monkeypatch.setattr(wfa.sync_workflows.privesc_mod, "risk_score", lambda raw: real_risk_score({}))
     monkeypatch.setattr(wfa.sync_workflows.fp, "fingerprint_service", lambda ip, port: {"service": "unknown"})
+    monkeypatch.setattr(wfa, "_add_tls", lambda report, session: None)
 
     report = asyncio.run(wfa.build_report_async(target="10.0.0.1", nmap=False))
     assert report.recon.target == "10.0.0.1"

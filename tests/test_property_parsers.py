@@ -172,7 +172,7 @@ def test_diff_reports_never_raises(old, new):
     new_d = new if isinstance(new, dict) else {}
     result = diff.diff_reports(old_d, new_d)
     d = result.to_dict()
-    assert set(d.keys()) == {"risk", "findings", "web", "recon"}
+    assert set(d.keys()) == {"risk", "findings", "web", "recon", "tls"}
     # Risk delta must always equal new - old.
     assert d["risk"]["delta"] == d["risk"]["new_score"] - d["risk"]["old_score"]
 

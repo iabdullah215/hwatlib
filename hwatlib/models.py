@@ -251,15 +251,18 @@ class DirBruteResult:
 @dataclass
 class WebResult:
     ok: bool = True
+    url: Optional[str] = None
     fetch: Optional[WebFetchResult] = None
     tech: Optional[TechFingerprint] = None
     sitemap: Optional[CrawlResult] = None
     openapi: Optional[OpenApiDiscovery] = None
+    active: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "ok": self.ok,
+            "url": self.url,
             "error": self.error,
             "headers": {} if self.fetch is None else self.fetch.headers,
             "forms": [] if self.fetch is None else [f.to_dict() for f in self.fetch.forms],
@@ -267,6 +270,7 @@ class WebResult:
             "tech": None if self.tech is None else self.tech.to_dict(),
             "sitemap": None if self.sitemap is None else self.sitemap.to_dict(),
             "openapi": None if self.openapi is None else self.openapi.to_dict(),
+            "active": list(self.active),
         }
 
 

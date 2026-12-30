@@ -23,7 +23,7 @@ def test_build_report_async_web_and_risk(monkeypatch):
 
     monkeypatch.setattr(wf, "new_session", lambda target, base_url=None, http_options=None: DummySession(target, base_url))
 
-    async def fake_scan_async(base_url: str, *, client, depth: int = 2):
+    async def fake_scan_async(base_url: str, *, client, depth: int = 2, active=False, active_params=None):
         assert depth == 2
         return WebResult(
             ok=True,
@@ -59,6 +59,7 @@ def test_build_report_async_web_and_risk(monkeypatch):
     # Avoid system/network touching parts.
     monkeypatch.setattr(wf, "_add_privesc", lambda report: None)
     monkeypatch.setattr(wf, "_add_fingerprint", lambda report, ip: None)
+    monkeypatch.setattr(wf, "_add_tls", lambda report, session: None)
 
     def fake_score_report(report):
         return RiskSummary(

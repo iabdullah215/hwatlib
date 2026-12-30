@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import urllib.parse
 from typing import Any, Dict, Iterable, List, Optional
 
 from . import dns as dns_mod
@@ -8,6 +9,7 @@ from . import plugins as plugins_mod
 from . import privesc as privesc_mod
 from . import recon as recon_mod
 from . import secrets as secrets_mod
+from . import tls as tls_mod
 from . import web as web_mod
 from .findings import score_report
 from .http import HttpOptions
@@ -30,12 +32,15 @@ def build_report(
     plugins: Optional[Iterable[str]] = None,
     http_options: Optional[HttpOptions] = None,
     nmap: bool = False,
+    active_web: bool = False,
 ) -> HwatReport:
     """Run a best-effort, safe-by-default report.
 
     Notes:
     - Does not perform state-changing actions.
     - Nmap is off by default; enable with nmap=True.
+    - Active web probing (sending test payloads to query parameters) is off by
+      default; enable with active_web=True only against authorized targets.
     """
 
     # Bind a run id for this report so logs and the report share a correlation
@@ -47,7 +52,8 @@ def build_report(
 
     ip = _add_recon(report, session, nmap=nmap)
     _add_dns(report, target, dns_wordlist=dns_wordlist, reverse_ips=reverse_ips)
-    _add_web(report, session, url=url)
+    _add_web(report, session, url=url, active=active_web)
+    _add_tls(report, session)
     _add_privesc(report)
     _add_secrets(report, secrets_paths=secrets_paths)
     _add_plugins(report, session, plugins=plugins)
@@ -144,17 +150,37 @@ def _add_dns(
         report.dns = DnsResultTyped(ok=False, error=str(e))
 
 
-def _add_web(report: HwatReport, session: HwatSession, *, url: Optional[str]) -> None:
+def _add_web(report: HwatReport, session: HwatSession, *, url: Optional[str], active: bool = False) -> None:
     base_url = url or session.ensure_base_url()
     if not base_url:
         return
 
     try:
         client = session.ensure_http()
-        report.web = web_mod.scan(base_url, client=client, timeout=session.http_options.timeout, depth=2)
+        report.web = web_mod.scan(
+            base_url, client=client, timeout=session.http_options.timeout, depth=2, active=active
+        )
     except Exception as e:
         logger.exception("Web phase failed target=%s url=%s: %s", session.target, base_url, e)
         report.web = WebResult(ok=False, error=str(e))
+
+
+def _add_tls(report: HwatReport, session: HwatSession) -> None:
+    """Inspect the target's TLS certificate/parameters on port 443.
+
+    Best-effort and read-only: a connect failure (no TLS service) is stored as
+    an ``ok=False`` result rather than raising, so a plain-HTTP target simply
+    yields an empty TLS section.
+    """
+    base_url = session.ensure_base_url()
+    host = urllib.parse.urlsplit(base_url).hostname if base_url else None
+    if not host:
+        host = session.target
+    try:
+        report.tls = tls_mod.inspect_tls_dict(host, 443, timeout=session.http_options.timeout)
+    except Exception as e:
+        logger.exception("TLS phase failed host=%s: %s", host, e)
+        report.tls = {"ok": False, "error": str(e)}
 
 
 def _add_privesc(report: HwatReport) -> None:

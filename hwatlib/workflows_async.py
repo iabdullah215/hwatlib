@@ -30,10 +30,12 @@ async def build_report_async(
     plugins: Optional[Iterable[str]] = None,
     http_options: Optional[HttpOptions] = None,
     nmap: bool = False,
+    active_web: bool = False,
 ) -> HwatReport:
     """Async mode for web crawling + header fetching.
 
-    Non-web parts remain best-effort and synchronous.
+    Non-web parts remain best-effort and synchronous. Active web probing is off
+    by default; enable with active_web=True only against authorized targets.
     """
 
     if not get_run_id():
@@ -43,7 +45,8 @@ async def build_report_async(
 
     ip = await _add_recon_async(report, session, nmap=nmap)
     await _add_dns_async(report, target, dns_wordlist=dns_wordlist, reverse_ips=reverse_ips)
-    await _add_web_async(report, session, url=url, http_options=http_options)
+    await _add_web_async(report, session, url=url, http_options=http_options, active=active_web)
+    _add_tls(report, session)
     _add_privesc(report)
     _add_secrets(report, secrets_paths=secrets_paths)
     await _add_plugins_async(report, session, plugins=plugins)
@@ -124,16 +127,21 @@ async def _add_web_async(
     *,
     url: Optional[str],
     http_options: Optional[HttpOptions],
+    active: bool = False,
 ) -> None:
     base_url = url or session.ensure_base_url()
     if not base_url:
         return
     try:
         async with AsyncHttpClient(options=http_options) as client:
-            report.web = await web_mod.scan_async(base_url, client=client, depth=2)
+            report.web = await web_mod.scan_async(base_url, client=client, depth=2, active=active)
     except Exception as e:
         logger.exception("Async web phase failed target=%s url=%s: %s", session.target, base_url, e)
         report.web = WebResult(ok=False, error=str(e))
+
+
+def _add_tls(report: HwatReport, session: HwatSession) -> None:
+    sync_workflows._add_tls(report, session)
 
 
 def _add_privesc(report: HwatReport) -> None:

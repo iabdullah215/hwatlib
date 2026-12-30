@@ -25,6 +25,7 @@ class HwatReport:
     recon: Any = field(default_factory=dict)
     dns: Any = field(default_factory=dict)
     web: Any = field(default_factory=dict)
+    tls: Any = field(default_factory=dict)
     privesc: Any = field(default_factory=dict)
     secrets: Any = field(default_factory=dict)
     plugins: Any = field(default_factory=dict)
@@ -35,6 +36,7 @@ class HwatReport:
             "recon": _to_dict(self.recon),
             "dns": _to_dict(self.dns),
             "web": _to_dict(self.web),
+            "tls": _to_dict(self.tls),
             "privesc": _to_dict(self.privesc),
             "secrets": _to_dict(self.secrets),
             "plugins": _to_dict(self.plugins),
@@ -67,6 +69,7 @@ class HwatReport:
         parts.append(section("Recon", self.recon))
         parts.append(section("DNS", self.dns))
         parts.append(section("Web", self.web))
+        parts.append(section("TLS", self.tls))
         parts.append(section("Privesc", self.privesc))
         parts.append(section("Secrets", self.secrets))
         parts.append(section("Plugins", self.plugins))
@@ -118,12 +121,20 @@ def _render_diff_html(diff: Dict[str, Any]) -> str:
     fnd = diff.get("findings") or {}
     web = diff.get("web") or {}
     recon = diff.get("recon") or {}
+    tls = diff.get("tls") or {}
     added = fnd.get("added") or []
     removed = fnd.get("removed") or []
 
     def _lst(items: List[Any]) -> str:
         items = [i for i in items if i not in (None, "")]
         return ", ".join(_esc(i) for i in items) if items else "<em>none</em>"
+
+    tls_changed = tls.get("changed") or []
+    tls_html = (
+        _lst([f'{c.get("field")}: {c.get("old")} \u2192 {c.get("new")}' for c in tls_changed])
+        if tls_changed
+        else "<em>none</em>"
+    )
 
     return (
         '<section class="diff"><h2>Changes since previous scan</h2>'
@@ -136,6 +147,7 @@ def _render_diff_html(diff: Dict[str, Any]) -> str:
         f'<strong>removed:</strong> {_lst(web.get("tech_hints_removed") or [])}</p>'
         f'<p><strong>Ports added:</strong> {_lst(recon.get("ports_added") or [])} &middot; '
         f'<strong>removed:</strong> {_lst(recon.get("ports_removed") or [])}</p>'
+        f"<p><strong>TLS changes:</strong> {tls_html}</p>"
         "</section>"
     )
 

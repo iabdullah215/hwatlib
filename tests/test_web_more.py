@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import asyncio
+
+import pytest
+
 import hwatlib.web as web
 from hwatlib.web import (
     WebScanner,
@@ -16,12 +20,108 @@ from hwatlib.web import (
     scan,
 )
 
+# A couple of tests below exercise the deprecated WebScanner on purpose.
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+
 
 class _Resp:
     def __init__(self, text="", headers=None, status_code=200):
         self.text = text
         self.headers = headers or {}
         self.status_code = status_code
+
+
+class _ProbeClient:
+    """Fake HttpClient whose body is computed from the requested URL."""
+
+    def __init__(self, responder):
+        self._responder = responder
+        self.urls = []
+
+    def get(self, url, timeout=5):
+        self.urls.append(url)
+        return _Resp(text=self._responder(url))
+
+
+def test_check_reflected_xss_indicator():
+    client = _ProbeClient(lambda url: "<html><script>alert(1)</script></html>")
+    hit = web.check_reflected_xss("http://site.test", "q", client=client)
+    assert hit is not None
+    assert hit["type"] == "reflected_xss"
+    assert hit["param"] == "q"
+
+
+def test_check_reflected_xss_escaped_none():
+    client = _ProbeClient(lambda url: "&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert web.check_reflected_xss("http://site.test", "q", client=client) is None
+
+
+def test_check_sqli_error_differential():
+    # DB error only appears when a quote is injected; baseline (?id=1) is clean.
+    def responder(url):
+        return "You have an error in your SQL syntax" if ("%27" in url or "%22" in url) else "ok"
+
+    hit = web.check_sqli_error("http://site.test", "id", client=_ProbeClient(responder))
+    assert hit is not None and hit["type"] == "sqli_error"
+
+
+def test_check_sqli_error_no_flag_when_baseline_errors():
+    # Error present even in the benign baseline -> not attributable to payload.
+    client = _ProbeClient(lambda url: "You have an error in your SQL syntax")
+    assert web.check_sqli_error("http://site.test", "id", client=client) is None
+
+
+def test_check_lfi_indicator():
+    def responder(url):
+        return "root:x:0:0:root:/root:/bin/bash" if "passwd" in url else "nope"
+
+    hit = web.check_lfi("http://site.test", "file", client=_ProbeClient(responder))
+    assert hit is not None and hit["type"] == "lfi"
+
+
+def test_active_checks_aggregates():
+    client = _ProbeClient(lambda url: "<script>alert(1)</script>")
+    hits = web.active_checks("http://site.test", params=["q"], client=client)
+    assert any(h["type"] == "reflected_xss" for h in hits)
+
+
+def test_scan_active_off_by_default():
+    client = _ProbeClient(lambda url: "<script>alert(1)</script>")
+    result = web.scan("http://site.test", client=client, depth=0)
+    assert result.active == []
+
+
+def test_scan_active_populates_indicators():
+    client = _ProbeClient(lambda url: "<script>alert(1)</script>")
+    result = web.scan(
+        "http://site.test", client=client, depth=0, active=True, active_params=["q"]
+    )
+    assert result.ok is True
+    assert any(ind["type"] == "reflected_xss" for ind in result.active)
+
+
+class _AsyncProbeClient:
+    def __init__(self, responder):
+        self._responder = responder
+
+    async def get(self, url, **kwargs):
+        return _Resp(text=self._responder(url))
+
+
+def test_active_checks_async_aggregates():
+    client = _AsyncProbeClient(lambda url: "<script>alert(1)</script>")
+    hits = asyncio.run(web.active_checks_async("http://site.test", params=["q"], client=client))
+    assert any(h["type"] == "reflected_xss" for h in hits)
+
+
+def test_check_sqli_error_async_differential():
+    def responder(url):
+        return "You have an error in your SQL syntax" if ("%27" in url or "%22" in url) else "ok"
+
+    hit = asyncio.run(
+        web.check_sqli_error_async("http://site.test", "id", client=_AsyncProbeClient(responder))
+    )
+    assert hit is not None and hit["type"] == "sqli_error"
 
 
 class _FakeClient:

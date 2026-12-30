@@ -4,6 +4,11 @@ from hwatlib.findings import (
     _score_privesc,
     _score_recon_tls,
     _score_secrets,
+    _score_tls,
+    _score_web_active,
+    _score_web_cookies,
+    _score_web_forms,
+    _score_web_headers,
     _score_web_tech,
     score_report,
 )
@@ -29,6 +34,189 @@ def test_score_secrets_medium():
 def test_score_secrets_none():
     assert _score_secrets({"max_risk": 2}) == (0, [])
     assert _score_secrets("not a dict") == (0, [])
+
+
+def test_score_web_headers_flags_missing():
+    pts, findings = _score_web_headers(
+        {"url": "http://site.test", "headers": {"Server": "nginx"}}
+    )
+    assert pts == 5
+    missing = findings[0].evidence["missing"]
+    assert "X-Frame-Options" in missing
+    assert "Content-Security-Policy" in missing
+    # HSTS must NOT be demanded on an http:// origin.
+    assert "Strict-Transport-Security" not in missing
+
+
+def test_score_web_headers_hsts_only_on_https():
+    _, findings = _score_web_headers(
+        {
+            "url": "https://site.test",
+            "headers": {
+                "Content-Security-Policy": "default-src 'self'",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        }
+    )
+    assert findings[0].evidence["missing"] == ["Strict-Transport-Security"]
+
+
+def test_score_web_headers_all_present_no_finding():
+    assert _score_web_headers(
+        {
+            "url": "http://site.test",
+            "headers": {
+                "Content-Security-Policy": "x",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        }
+    ) == (0, [])
+
+
+def test_score_web_headers_no_headers_no_finding():
+    assert _score_web_headers({"url": "http://site.test"}) == (0, [])
+    assert _score_web_headers("not a dict") == (0, [])
+
+
+def test_score_web_cookies_flags_missing_flags():
+    pts, findings = _score_web_cookies(
+        {"url": "https://site.test", "headers": {"Set-Cookie": "sid=abc; Path=/"}}
+    )
+    assert pts == 5
+    missing = findings[0].evidence["missing_attributes"]
+    assert missing == ["HttpOnly", "Secure", "SameSite"]
+
+
+def test_score_web_cookies_secure_not_required_on_http():
+    _, findings = _score_web_cookies(
+        {"url": "http://site.test", "headers": {"Set-Cookie": "sid=abc; HttpOnly; SameSite=Lax"}}
+    )
+    # Fully hardened for an http origin -> no finding.
+    assert findings == []
+
+
+def test_score_web_cookies_hardened_no_finding():
+    assert _score_web_cookies(
+        {
+            "url": "https://site.test",
+            "headers": {"Set-Cookie": "sid=abc; HttpOnly; Secure; SameSite=Strict"},
+        }
+    ) == (0, [])
+
+
+def test_score_web_cookies_no_cookie_no_finding():
+    assert _score_web_cookies({"url": "https://site.test", "headers": {}}) == (0, [])
+
+
+def test_score_web_active_indicators_are_low():
+    pts, findings = _score_web_active(
+        {
+            "active": [
+                {"type": "reflected_xss", "param": "q", "url": "http://x?q=...", "detail": "d"},
+                {"type": "sqli_error", "param": "id", "url": "http://x?id=...", "detail": "d"},
+            ]
+        }
+    )
+    assert pts == 5
+    assert {f.severity for f in findings} == {"low"}
+    assert all("indicator" in f.recommendation.lower() for f in findings)
+
+
+def test_score_web_forms_password_over_http():
+    pts, findings = _score_web_forms(
+        {
+            "url": "http://site.test/login",
+            "forms": [{"action": "/auth", "method": "post", "inputs": [{"name": "pw", "type": "password"}]}],
+        }
+    )
+    assert pts == 10
+    assert findings[0].severity == "medium"
+
+
+def test_score_web_forms_password_over_https_ok():
+    assert _score_web_forms(
+        {
+            "url": "https://site.test/login",
+            "forms": [{"inputs": [{"type": "password"}]}],
+        }
+    ) == (0, [])
+
+
+def test_score_web_forms_no_password_no_finding():
+    assert _score_web_forms(
+        {"url": "http://site.test", "forms": [{"inputs": [{"type": "text"}]}]}
+    ) == (0, [])
+
+
+def test_score_web_active_empty_no_finding():
+    assert _score_web_active({"active": []}) == (0, [])
+    assert _score_web_active({}) == (0, [])
+
+
+def test_score_tls_not_ok_no_finding():
+    assert _score_tls({"ok": False}) == (0, [])
+    assert _score_tls("nope") == (0, [])
+
+
+def test_score_tls_expired_high():
+    pts, findings = _score_tls(
+        {"ok": True, "host": "site.test", "port": 443, "expired": True, "not_after": "2020-01-01"}
+    )
+    assert pts == 25
+    assert findings[0].severity == "high"
+    assert findings[0].category == "tls"
+
+
+def test_score_tls_expiring_soon_low():
+    pts, findings = _score_tls(
+        {"ok": True, "host": "site.test", "port": 443, "expired": False, "days_until_expiry": 7}
+    )
+    assert pts == 5
+    assert findings[0].title == "TLS certificate expiring soon"
+
+
+def test_score_tls_weak_protocol_and_cipher():
+    pts, findings = _score_tls(
+        {
+            "ok": True,
+            "host": "site.test",
+            "port": 443,
+            "days_until_expiry": 200,
+            "weak_protocol": True,
+            "protocol": "TLSv1",
+            "supports_weak_ciphers": True,
+        }
+    )
+    titles = {f.title for f in findings}
+    assert "Weak TLS protocol negotiated" in titles
+    assert "Weak TLS cipher supported" in titles
+    assert pts == 30
+
+
+def test_score_tls_healthy_no_finding():
+    assert _score_tls(
+        {
+            "ok": True,
+            "host": "site.test",
+            "port": 443,
+            "expired": False,
+            "days_until_expiry": 200,
+            "weak_protocol": False,
+            "weak_cipher": False,
+            "supports_weak_ciphers": False,
+            "self_signed": False,
+        }
+    ) == (0, [])
+
+
+def test_score_report_includes_tls_findings():
+    report = _report(tls={"ok": True, "host": "site.test", "port": 443, "expired": True})
+    summary = score_report(report)
+    assert any(f.category == "tls" and f.severity == "high" for f in summary.findings)
 
 
 def test_score_privesc_levels():
